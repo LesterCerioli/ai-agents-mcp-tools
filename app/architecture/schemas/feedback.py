@@ -54,6 +54,19 @@ class ArchitectureFeedback(BaseModel):
 class StageExecutionStatus(str, Enum):
     EXECUTED = "executed"
     PRESERVED = "preserved"
+    FAILED = "failed"
+    SKIPPED = "skipped"
+
+
+class PipelineStatus(str, Enum):
+    """Lifecycle state of an architecture pipeline execution."""
+
+    PENDING = "pending"
+    RUNNING = "running"
+    AWAITING_VALIDATION = "awaiting_validation"
+    RE_EVALUATING = "re-evaluating"
+    COMPLETED = "completed"
+    FAILED = "failed"
 
 
 class StageExecutionEntry(BaseModel):
@@ -61,19 +74,48 @@ class StageExecutionEntry(BaseModel):
     status: StageExecutionStatus
     duration_seconds: float = 0.0
     detail: str = ""
+    agent_name: str = ""
+    attempt: int = 1
+    artifact_refs: list[str] = Field(default_factory=list)
+    error: str | None = None
+    started_at: float = 0.0
+    finished_at: float = 0.0
 
 
 class PipelineExecutionLog(BaseModel):
     
     job_id: str
-    iteration_id: str
+    iteration_id: str = ""
     entries: list[StageExecutionEntry] = Field(default_factory=list)
+    status: PipelineStatus = PipelineStatus.PENDING
+    started_at: float = 0.0
+    finished_at: float | None = None
+    re_evaluation_count: int = 0
+    error: str | None = None
 
     def executed_stages(self) -> list[ArchitectureStage]:
         return [e.stage for e in self.entries if e.status == StageExecutionStatus.EXECUTED]
 
     def preserved_stages(self) -> list[ArchitectureStage]:
         return [e.stage for e in self.entries if e.status == StageExecutionStatus.PRESERVED]
+
+    def failed_stages(self) -> list[ArchitectureStage]:
+        return [e.stage for e in self.entries if e.status == StageExecutionStatus.FAILED]
+
+    def entries_for(self, stage: ArchitectureStage) -> list[StageExecutionEntry]:
+        return [e for e in self.entries if e.stage == stage]
+
+    def artifact_refs(self) -> list[str]:
+        return [ref for entry in self.entries for ref in entry.artifact_refs]
+
+    def total_duration_seconds(self) -> float:
+        if self.started_at and self.finished_at is not None:
+            return round(self.finished_at - self.started_at, 6)
+        return round(sum(e.duration_seconds for e in self.entries), 6)
+
+    def add_entry(self, entry: StageExecutionEntry) -> StageExecutionEntry:
+        self.entries.append(entry)
+        return entry
 
 
 class SectionDiff(BaseModel):
