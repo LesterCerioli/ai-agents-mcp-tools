@@ -1193,13 +1193,13 @@ Interactive docs: `http://localhost:3030/docs`
 ### Production
 
 ```bash
-uvicorn app.main:app --host 0.0.0.0 --port 6000
+uvicorn app.main:app --host 0.0.0.0 --port 9000
 ```
 
 ### CLI against a local API
 
 ```bash
-AGENTS_API_URL=http://localhost:6000 agents ask "minha aplicação Go não está compilando" \
+AGENTS_API_URL=http://localhost:9000 agents ask "minha aplicação Go não está compilando" \
   --path /path/to/project
 ```
 
@@ -1209,28 +1209,28 @@ AGENTS_API_URL=http://localhost:6000 agents ask "minha aplicação Go não está
 
 Start the server first:
 ```bash
-uvicorn app.main:app --host 0.0.0.0 --port 6000
+uvicorn app.main:app --host 0.0.0.0 --port 9000
 ```
 
 Then test with curl:
 
 ```bash
 # Health check
-curl http://localhost:6000/health
+curl http://localhost:9000/health
 
 # List all agents
-curl http://localhost:6000/agents
+curl http://localhost:9000/agents
 
 # List all 118 skills
-curl http://localhost:6000/skills
+curl http://localhost:9000/skills
 
 # List skills for a specific agent
-curl "http://localhost:6000/skills?agent=go"
-curl "http://localhost:6000/skills?agent=diagnostic"
-curl "http://localhost:6000/skills?agent=nextjs"
+curl "http://localhost:9000/skills?agent=go"
+curl "http://localhost:9000/skills?agent=diagnostic"
+curl "http://localhost:9000/skills?agent=nextjs"
 
 # Execute a skill directly (Go: generate Fiber handler)
-curl -X POST http://localhost:6000/skills/execute \
+curl -X POST http://localhost:9000/skills/execute \
   -H "Content-Type: application/json" \
   -d '{
     "agent": "go",
@@ -1242,7 +1242,7 @@ curl -X POST http://localhost:6000/skills/execute \
   }'
 
 # Natural language intent routing (Portuguese)
-curl -X POST http://localhost:6000/workflow/ask \
+curl -X POST http://localhost:9000/workflow/ask \
   -H "Content-Type: application/json" \
   -d '{
     "query": "criar uma entidade Product com os campos name, price e active",
@@ -1256,7 +1256,7 @@ curl -X POST http://localhost:6000/workflow/ask \
   }'
 
 # Diagnose and fix Go error
-curl -X POST http://localhost:6000/workflow/diagnose \
+curl -X POST http://localhost:9000/workflow/diagnose \
   -H "Content-Type: application/json" \
   -d '{
     "language": "go",
@@ -1269,7 +1269,7 @@ curl -X POST http://localhost:6000/workflow/diagnose \
   }'
 
 # Full project scaffold
-curl -X POST http://localhost:6000/workflow/scaffold \
+curl -X POST http://localhost:9000/workflow/scaffold \
   -H "Content-Type: application/json" \
   -d '{
     "objective": "Go microservice for order management with Fiber, PostgreSQL, JWT auth",
@@ -1281,20 +1281,20 @@ curl -X POST http://localhost:6000/workflow/scaffold \
   }'
 
 # Architecture pipeline - parse business objective
-curl -X POST http://localhost:6000/architecture/parse \
+curl -X POST http://localhost:9000/architecture/parse \
   -H "Content-Type: application/json" \
   -d '{
     "objective": "Build a HIPAA-compliant telemedicine platform for 10,000 concurrent patients"
   }'
 
 # MCP endpoints
-curl http://localhost:6000/mcp/architecture
-curl http://localhost:6000/mcp/backend
-curl http://localhost:6000/mcp/frontend
-curl http://localhost:6000/mcp/orchestrate
-curl http://localhost:6000/mcp/solid
-curl http://localhost:6000/mcp/design-patterns
-curl http://localhost:6000/mcp/quality-assessment
+curl http://localhost:9000/mcp/architecture
+curl http://localhost:9000/mcp/backend
+curl http://localhost:9000/mcp/frontend
+curl http://localhost:9000/mcp/orchestrate
+curl http://localhost:9000/mcp/solid
+curl http://localhost:9000/mcp/design-patterns
+curl http://localhost:9000/mcp/quality-assessment
 ```
 
 ---
@@ -1311,8 +1311,8 @@ curl http://localhost:6000/mcp/quality-assessment
 | `LLM_MODEL_2` | `Qwen/Qwen2.5-Coder-7B-Instruct` | Code-specialized model — used in dual extraction fallback |
 | `LLM_MAX_TOKENS` | `4096` | Maximum output tokens per request |
 | `LLM_TEMPERATURE` | `0.1` | Sampling temperature |
-| `API_HOST` | `0.0.0.0` | Server bind address — must be `0.0.0.0`, not `localhost:6000` (`app/main.py:1529`) |
-| `API_PORT` | `3030` | Server port (`API_PORT=6000` for local, `3443` for `make dev` in `Makefile:8`) |
+| `API_HOST` | `0.0.0.0` | Server bind address — must be `0.0.0.0`, not `localhost:9000` (`app/main.py:1529`) |
+| `API_PORT` | `3030` | Server port (`API_PORT=9000` for local, `3443` for `make dev` in `Makefile:8`) |
 | `API_BASE_URL` | — | Public URL of this service (injected into the CLI install script at `app/cli/install.sh:4`) |
 | `AGENTS_API_URL` | — | URL the CLI binary uses to reach the API (baked at build via `app/cli/_build_config.py`) |
 
@@ -1453,6 +1453,47 @@ class MySkill(BaseSkill):
             artifacts=[CodeArtifact(f"{resource}.go", code, "go")],
         )
 ```
+
+---
+
+## What's New in This Branch (v0.5.1)
+
+
+### Enhanced Agent Orchestrator (`app/agents/orchestrator.py`)
+
+| Feature | Description |
+|---------|-------------|
+| **LLM-Powered Planning** | Uses Grok (or fallback LLM) to analyze the instruction + project context and create an intelligent execution plan with dependency ordering. Falls back to BM25 if LLM unavailable. |
+| **Dependency-Aware Parallel Execution** | Skills execute in parallel respecting their dependency graph (`depends_on`). Uses `asyncio.Semaphore` to limit concurrency (default: 4). |
+| **Automatic Skill Delegation** | The orchestrator automatically selects and delegates to appropriate agents/skills based on context — no manual skill picking required. |
+| **Context Propagation** | Completed task outputs (artifacts, summaries, dependencies) are passed to dependent tasks automatically. |
+| **Hybrid Planning** | Combines LLM analysis (Grok) with BM25 fast matching for optimal skill selection. |
+
+### New API Endpoints
+
+| Endpoint | Method | Description |
+|----------|--------|-------------|
+| `/plan` | POST | Create an execution plan without executing. Returns analysis, tasks, source, and execution graph. |
+| `/skills/parallel` | POST | Execute multiple skills in parallel (no dependency analysis). Useful for batch operations. |
+| `/orchestrate` | POST | Enhanced — now accepts `context`, `project_files`, `project_type` for richer planning. |
+
+### Improved Workflow Endpoints
+
+- **`/workflow/improve`** — Now uses enhanced orchestrator with parallel execution, dependency awareness, and Grok complement for low coverage.
+- **`/workflow/grok/improve`** — Same enhancement with `force_grok: true` context flag for Grok-first planning.
+
+### Key Implementation Details
+
+- **`SkillTask`** — Dataclass representing a skill execution with `depends_on`, `priority`, `metadata`.
+- **`ExecutionGraph`** — Dependency graph with `get_ready_tasks(completed)` for topological execution.
+- **`GrokPlanner`** — Creates plans with steps containing skill, params, reason, depends_on, confidence.
+- **`GenericLLMPlanner`** — Fallback planner for non-Grok LLM providers (Hugging Face).
+- **`max_parallel`** — Configurable concurrency limit (default: 4, set via `_ORCHESTRATOR_MAX_PARALLEL`).
+- **`use_llm_planning`** — Toggle LLM planning on/off (default: true when LLM available).
+
+### Version Bump
+
+- `0.5.0` → `0.5.1` in `pyproject.toml` and `app/cli/_version.py`.
 
 ---
 

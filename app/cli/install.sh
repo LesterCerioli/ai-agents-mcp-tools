@@ -14,7 +14,7 @@ echo ""
 if [ "$OS" = "Linux" ]; then
     DOWNLOAD_URL="$API_BASE/cli/download/linux"
 elif [ "$OS" = "Darwin" ]; then
-    DOWNLOAD_URL="$API_BASE/cli/download/linux"
+    DOWNLOAD_URL="$API_BASE/cli/download/macos"
 else
     echo "Unsupported OS: $OS"
     echo "For Windows, download manually from: $API_BASE/cli/download/windows"
