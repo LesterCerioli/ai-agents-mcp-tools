@@ -33,6 +33,10 @@ _sessions_creation_lock = asyncio.Lock()
 _execution_plans: dict[str, Any] = {}
 _plan_status: dict[str, dict[str, Any]] = {}
 
+# Configuration for enhanced orchestrator
+_ORCHESTRATOR_MAX_PARALLEL = 4
+_ORCHESTRATOR_USE_LLM_PLANNING = True
+
 
 async def _get_or_create_session(session_id: str | None, pipeline_context_cls: type) -> tuple[str, asyncio.Lock]:
     
@@ -59,7 +63,12 @@ async def lifespan(app: FastAPI):
     llm, go_llm, label = create_llm_providers()
     _llm_provider_label = label
     _go_llm = go_llm
-    _orchestrator = AgentOrchestrator(llm=llm, go_llm=_go_llm)
+    _orchestrator = AgentOrchestrator(
+        llm=llm,
+        go_llm=_go_llm,
+        max_parallel=_ORCHESTRATOR_MAX_PARALLEL,
+        use_llm_planning=_ORCHESTRATOR_USE_LLM_PLANNING,
+    )
     _workflow_coordinator = WorkflowCoordinator(orchestrator=_orchestrator, llm=llm)
     _feedback_engine = FeedbackEngine(coordinator=_workflow_coordinator)
 
@@ -171,6 +180,21 @@ class SkillRequest(BaseModel):
 
 class OrchestrateRequest(BaseModel):
     task: str
+    context: dict[str, Any] = {}
+    project_files: list[dict[str, Any]] = []
+    project_type: str = "unknown"
+
+
+class PlanRequest(BaseModel):
+    task: str
+    context: dict[str, Any] = {}
+    project_files: list[dict[str, Any]] = []
+    project_type: str = "unknown"
+
+
+class ParallelSkillsRequest(BaseModel):
+    skills: list[dict[str, Any]]
+    max_parallel: int | None = None
 
 
 class SkillResultResponse(BaseModel):
@@ -257,6 +281,13 @@ async def download_windows():
     return WindowsInstallerService().download()
 
 
+@app.get("/cli/download/macos", tags=["CLI"])
+async def download_macos():
+    """Download the macOS CLI binary."""
+    from app.cli.services.macos_installer_service import MacOSInstallerService
+    return MacOSInstallerService().download()
+
+
 @app.get("/cli/install.sh", tags=["CLI"], response_class=PlainTextResponse)
 async def cli_install_script():
     """Serve the Linux/macOS install script with the API URL injected from environment."""
@@ -287,11 +318,13 @@ async def cli_status():
     """Check which CLI installers are available for download + Grok provider status."""
     from app.cli.services.linux_installer_service import LinuxInstallerService
     from app.cli.services.windows_installer_service import WindowsInstallerService
+    from app.cli.services.macos_installer_service import MacOSInstallerService
     import os
     has_grok = bool(os.getenv("GROCK_API_TOKEN") or os.getenv("GROK_API_TOKEN") or os.getenv("XAI_API_KEY"))
     return {
         "linux": LinuxInstallerService().is_available(),
         "windows": WindowsInstallerService().is_available(),
+        "macos": MacOSInstallerService().is_available(),
         "provider": _llm_provider_label if '_llm_provider_label' in globals() else "unknown",
         "grok_configured": has_grok,
         "grok_forced": has_grok,
@@ -397,10 +430,16 @@ async def orchestrate(request: OrchestrateRequest):
     if not _orchestrator:
         raise HTTPException(503, "Service not initialized")
 
-    result = await _orchestrator.run(request.task)
+    result = await _orchestrator.run(
+        task=request.task,
+        context=request.context,
+        project_files=request.project_files,
+        project_type=request.project_type,
+    )
     return {
         "success": result.success,
         "plan": result.plan.analysis,
+        "plan_source": result.plan.source,
         "tasks_completed": len(result.agent_results),
         "errors": result.errors,
         "artifacts": [
@@ -413,12 +452,52 @@ async def orchestrate(request: OrchestrateRequest):
 
 
 @app.post("/plan", tags=["Orchestration"])
-async def create_plan(request: OrchestrateRequest):
+async def create_plan(request: PlanRequest):
     if not _orchestrator:
         raise HTTPException(503, "Service not initialized")
 
-    plan = await _orchestrator.plan(request.task)
-    return {"analysis": plan.analysis, "tasks": plan.tasks}
+    plan = await _orchestrator.plan(
+        task=request.task,
+        context=request.context,
+        project_files=request.project_files,
+        project_type=request.project_type,
+    )
+    return {
+        "analysis": plan.analysis,
+        "tasks": plan.tasks,
+        "source": plan.source,
+        "execution_graph": {
+            "task_count": len(plan.execution_graph.tasks) if plan.execution_graph else 0,
+        } if plan.execution_graph else None,
+    }
+
+
+@app.post("/skills/parallel", tags=["Orchestration"])
+async def execute_skills_parallel(request: ParallelSkillsRequest):
+    """Execute multiple skills in parallel without dependency analysis."""
+    if not _orchestrator:
+        raise HTTPException(503, "Service not initialized")
+
+    max_parallel = request.max_parallel or _ORCHESTRATOR_MAX_PARALLEL
+    results = await _orchestrator.run_skills_parallel(request.skills)
+    
+    return {
+        "success": all(r.success for r in results),
+        "results": [
+            {
+                "agent": r.agent_name,
+                "success": r.success,
+                "summary": r.summary,
+                "artifacts": [
+                    {"filename": a.filename, "language": a.language, "description": a.description}
+                    for a in r.all_artifacts
+                ],
+                "error": r.error,
+            }
+            for r in results
+        ],
+        "total_artifacts": sum(len(r.all_artifacts) for r in results),
+    }
 
 
 
@@ -932,12 +1011,11 @@ async def workflow_improve(request: ImproveRequest):
     """
     Improve or extend an existing project from a natural-language instruction.
 
-    FORÇADO Grok + Skills:
-      1. Grok avalia projeto existente (estrutura, stack, débito) e mapeia requisitos -> skills.
-      2. BM25 + Grok selecionam skills concretas (agent, skill, params).
-      3. Cada skill é executada com params extraídos por Grok (dual_extractor Grok-first).
-      4. Se skills cobrem pouco da instrução, Grok gera artifact complementar de correção/criação.
-    O GROCK_API_TOKEN é lido do ambiente e nunca exposto.
+    Enhanced with automatic skill delegation and parallel execution:
+      1. LLM (Grok) analyzes project and creates execution plan with dependencies
+      2. Skills automatically selected and delegated based on context
+      3. Skills executed in parallel respecting dependency graph
+      4. Grok generates complementary artifacts if coverage is low
     """
     if not _orchestrator:
         raise HTTPException(503, "Service not initialized")
@@ -950,142 +1028,37 @@ async def workflow_improve(request: ImproveRequest):
     )
     enriched_task = f"{project_summary} Instruction: {request.instruction}"
 
-    # 1. Grok-first analysis + plan (avalia projeto existente de verdade)
-    grok_plan: dict[str, Any] = {}
+    # Build context for enhanced planning
+    context = {
+        "project_type": request.project_type,
+        "file_count": len(file_paths),
+        "file_paths": file_paths[:50],
+        "instruction": request.instruction,
+    }
+
+    # Use enhanced orchestrator with LLM planning and parallel execution
+    # This automatically handles Grok analysis, skill selection, and parallel execution
+    result = await _orchestrator.run(
+        task=enriched_task,
+        context=context,
+        project_files=request.project_files,
+        project_type=request.project_type,
+    )
+
+    # Extract Grok analysis from plan if available
     grok_analysis = ""
-    try:
-        from app.llm.grok_analyzer import grok_analyze_and_plan
-        grok_llm = _orchestrator.agents["nextjs"].llm or _orchestrator.agents["go"].llm if _orchestrator else None
-        grok_plan = await grok_analyze_and_plan(
-            instruction=request.instruction,
-            project_files=request.project_files,
-            project_type=request.project_type,
-            llm=grok_llm,
-            orchestrator=_orchestrator,
-        )
-        grok_analysis = grok_plan.get("analysis", "")
-        logger.info("workflow/improve Grok plan source=%s skills=%s", grok_plan.get("source"), len(grok_plan.get("skills", [])))
-    except Exception as exc:
-        logger.debug("Grok analyze fallback: %s", exc)
+    grok_source = "orchestrator"
+    if result.plan.source in ("grok", "llm"):
+        grok_analysis = result.plan.analysis
+        grok_source = result.plan.source
 
-    # 2. Determina plan final: prefere Grok quando útil, senão BM25
-    plan = await _orchestrator.plan(enriched_task)
-    # Se Grok sugeriu skills válidas, mescla (prioriza Grok, completa com BM25 se menos de 3)
-    candidate_tasks: list[dict[str, Any]] = []
-    if grok_plan.get("skills"):
-        seen = set()
-        for item in grok_plan["skills"]:
-            key = (item.get("agent"), item.get("skill"))
-            if key not in seen and item.get("agent") in _orchestrator.agents:
-                candidate_tasks.append(item)
-                seen.add(key)
-        # Complementa com BM25 se Grok sugeriu poucas
-        if len(candidate_tasks) < 2:
-            for t in plan.tasks:
-                key = (t.get("agent"), t.get("skill"))
-                if key not in seen:
-                    candidate_tasks.append(t)
-                    seen.add(key)
-        plan_analysis = grok_analysis or plan.analysis
-    else:
-        candidate_tasks = plan.tasks
-        plan_analysis = plan.analysis
+    # If low artifact coverage, try Grok complement
+    all_artifacts = result.all_artifacts
+    summaries = []
+    for r in result.agent_results:
+        status = "✓" if r.success else "✗"
+        summaries.append(f"{status} [{r.agent_name}] {r.summary}")
 
-    go_ctx = _parse_go_context(request.project_files)
-
-    _hf_token = os.getenv("HUGGINGFACE_TOKEN", "")
-    _model_1 = os.getenv("LLM_MODEL_1", "")
-    _model_2 = os.getenv("LLM_MODEL_2", "")
-    _model_go = os.getenv("LLM_MODEL_GO", "")
-    # Grok token não é logado — só checado se existe para forçar uso
-    _has_grok = bool(os.getenv("GROCK_API_TOKEN") or os.getenv("GROK_API_TOKEN") or os.getenv("XAI_API_KEY"))
-
-    all_artifacts = []
-    errors: list[str] = []
-    summaries: list[str] = []
-
-    for task_spec in candidate_tasks[:10]:
-        agent_name = task_spec.get("agent", "")
-        skill_name = task_spec.get("skill", "")
-        # Se Grok já forneceu params, usa-os como base
-        prefetched_params = task_spec.get("params") if isinstance(task_spec.get("params"), dict) else {}
-
-        if agent_name not in _orchestrator.agents:
-            errors.append(f"Unknown agent: {agent_name}")
-            continue
-
-        agent = _orchestrator.agents[agent_name]
-
-        try:
-            params: dict[str, Any] = dict(prefetched_params) if prefetched_params else {}
-
-            # Se ainda sem params suficientes, tenta Grok-first dual extractor
-            if not params or any(not str(v).strip() for v in params.values()):
-                # Tenta Grok direto primeiro
-                if _has_grok:
-                    try:
-                        from app.llm.dual_extractor import extract_params_grok
-                        skill_obj = agent.get_skill(skill_name)
-                        required = [p for p in skill_obj.schema()["parameters"] if p.get("required", True)]
-                        if required:
-                            extracted = await extract_params_grok(
-                                skill_name=skill_name,
-                                task=enriched_task,
-                                required_params=required,
-                                system_prompt=agent.system_prompt,
-                            )
-                            if extracted:
-                                # Merge: prefetched + extracted, prefetched tem prioridade
-                                for k, v in extracted.items():
-                                    if k not in params or not str(params[k]).strip():
-                                        params[k] = v
-                    except Exception:
-                        pass
-
-                # Fallback dual HF (também tenta Grok internamente)
-                if (not params or len(params) < 1) and _hf_token and (_model_1 or _model_2):
-                    try:
-                        from app.llm.dual_extractor import extract_params_dual
-                        skill_obj = agent.get_skill(skill_name)
-                        required = [p for p in skill_obj.schema()["parameters"] if p.get("required", True)]
-                        primary_model = _model_go if (agent_name == "go" and _model_go) else _model_1
-                        extracted = await extract_params_dual(
-                            skill_name=skill_name,
-                            task=enriched_task,
-                            required_params=required,
-                            system_prompt=agent.system_prompt,
-                            token=_hf_token,
-                            model_1=primary_model or _model_1,
-                            model_2=_model_2,
-                        )
-                        if extracted:
-                            for k, v in extracted.items():
-                                if k not in params or not str(params[k]).strip():
-                                    params[k] = v
-                    except Exception:
-                        pass
-
-            if not params:
-                params = _fallback_params(skill_name, request.instruction, go_ctx)
-            else:
-                # Completa params faltantes com fallback
-                fb = _fallback_params(skill_name, request.instruction, go_ctx)
-                for k, v in fb.items():
-                    if k not in params or not str(params[k]).strip():
-                        params[k] = v
-
-            skill_result = await agent.execute_skill(skill_name, **params)
-            all_artifacts.extend(skill_result.artifacts)
-            summaries.append(
-                f"{'✓' if skill_result.success else '✗'} [{agent_name}] {skill_name}: {skill_result.summary}"
-            )
-            if not skill_result.success and skill_result.error:
-                errors.append(f"{agent_name}.{skill_name}: {skill_result.error}")
-
-        except Exception as exc:
-            errors.append(f"{agent_name}.{skill_name}: {exc}")
-
-    # 4. Se pouca cobertura, gera artifact complementar via Grok (avalia + corrige)
     if len(all_artifacts) < 3:
         try:
             from app.llm.grok_analyzer import grok_fix_project_files
@@ -1097,9 +1070,7 @@ async def workflow_improve(request: ImproveRequest):
                 llm=grok_llm,
             )
             for art in extras:
-                # Art já é dict com filename/content/language
                 from app.skills.base import CodeArtifact
-                # Evita duplicar filename já gerado
                 existing = {a.filename for a in all_artifacts}
                 if art["filename"] not in existing:
                     all_artifacts.append(CodeArtifact(
@@ -1109,16 +1080,18 @@ async def workflow_improve(request: ImproveRequest):
                         description=art["description"],
                     ))
                     summaries.append(f"✓ [grok] complement: {art['filename']}")
+                    grok_source = "grok_complement"
         except Exception as exc:
             logger.debug("Grok complement failed: %s", exc)
 
     return {
-        "success": len(errors) == 0,
+        "success": result.success,
         "instruction": request.instruction,
         "project_type": request.project_type,
-        "plan": plan_analysis,
+        "plan": result.plan.analysis,
+        "plan_source": result.plan.source,
         "grok_analysis": grok_analysis,
-        "grok_source": grok_plan.get("source", "none") if grok_plan else "none",
+        "grok_source": grok_source,
         "provider": _llm_provider_label if '_llm_provider_label' in globals() else "unknown",
         "artifacts": [
             {
@@ -1129,8 +1102,10 @@ async def workflow_improve(request: ImproveRequest):
             }
             for a in all_artifacts
         ],
-        "errors": errors,
+        "errors": result.errors,
         "summary": "\n".join(summaries),
+        "dependencies": result.all_dependencies,
+        "tasks_executed": len(result.agent_results),
     }
 
 
@@ -1249,49 +1224,67 @@ async def workflow_grok_improve(request: GrokImproveRequest):
     """
     Full Grok flow for existing projects: evaluate + execute skills + complement with Grok.
 
-    If execute=False, only evaluates (equivalent to /workflow/grok/evaluate).
-    If execute=True, executes all suggested skills and returns artifacts.
+    Enhanced with automatic skill delegation and parallel execution:
+      1. Grok analyzes project and creates execution plan with dependencies
+      2. Skills automatically selected and delegated based on context
+      3. Skills executed in parallel respecting dependency graph
+      4. Grok generates complementary artifacts if coverage is low
     """
     if not _orchestrator:
         raise HTTPException(503, "Service not initialized")
-    from app.llm.grok_analyzer import grok_analyze_and_plan, grok_fix_project_files
 
-    grok_llm = _orchestrator.agents["nextjs"].llm or _orchestrator.agents["go"].llm if _orchestrator else None
-    plan = await grok_analyze_and_plan(
-        instruction=request.instruction,
+    file_paths = [f["path"] for f in request.project_files if f.get("path")]
+    project_summary = (
+        f"[Existing {request.project_type} project — {len(file_paths)} files: "
+        f"{', '.join(file_paths[:20])}"
+        f"{'...' if len(file_paths) > 20 else ''}]"
+    )
+    enriched_task = f"{project_summary} Instruction: {request.instruction}"
+
+    context = {
+        "project_type": request.project_type,
+        "file_count": len(file_paths),
+        "file_paths": file_paths[:50],
+        "instruction": request.instruction,
+        "force_grok": True,
+    }
+
+    if not request.execute:
+        # Just evaluate - return the plan
+        plan = await _orchestrator.plan(
+            task=enriched_task,
+            context=context,
+            project_files=request.project_files,
+            project_type=request.project_type,
+        )
+        return {
+            "success": True,
+            "project_type": request.project_type,
+            "execute": False,
+            "analysis": plan.analysis,
+            "tasks": plan.tasks,
+            "source": plan.source,
+        }
+
+    # Execute with enhanced orchestrator (parallel, dependency-aware)
+    result = await _orchestrator.run(
+        task=enriched_task,
+        context=context,
         project_files=request.project_files,
         project_type=request.project_type,
-        llm=grok_llm,
-        orchestrator=_orchestrator,
     )
-    if not request.execute:
-        return {"success": True, "project_type": request.project_type, "execute": False, **plan}
 
-    all_artifacts: list[dict] = []
-    errors: list[str] = []
-    summaries: list[str] = []
-    for spec in plan.get("skills", [])[:8]:
-        agent_name = spec.get("agent", "")
-        skill_name = spec.get("skill", "")
-        params = spec.get("params", {}) if isinstance(spec.get("params"), dict) else {}
-        if agent_name not in _orchestrator.agents:
-            errors.append(f"Unknown agent: {agent_name}")
-            continue
-        try:
-            agent = _orchestrator.agents[agent_name]
-            result = await agent.execute_skill(skill_name, **params)
-            all_artifacts.extend([
-                {"filename": a.filename, "content": a.content, "language": a.language, "description": a.description}
-                for a in result.artifacts
-            ])
-            summaries.append(f"{'✓' if result.success else '✗'} [{agent_name}] {skill_name}: {result.summary}")
-            if not result.success and result.error:
-                errors.append(f"{agent_name}.{skill_name}: {result.error}")
-        except Exception as exc:
-            errors.append(f"{agent_name}.{skill_name}: {exc}")
+    all_artifacts = result.all_artifacts
+    summaries = []
+    for r in result.agent_results:
+        status = "✓" if r.success else "✗"
+        summaries.append(f"{status} [{r.agent_name}] {r.summary}")
 
-    if len(all_artifacts) < 2 and grok_llm is not None:
+    # Grok complement if low coverage
+    if len(all_artifacts) < 3:
         try:
+            from app.llm.grok_analyzer import grok_fix_project_files
+            grok_llm = _orchestrator.agents["nextjs"].llm or _orchestrator.agents["go"].llm if _orchestrator else None
             extras = await grok_fix_project_files(
                 instruction=request.instruction,
                 project_files=request.project_files,
@@ -1299,22 +1292,39 @@ async def workflow_grok_improve(request: GrokImproveRequest):
                 llm=grok_llm,
             )
             for art in extras:
-                if art["filename"] not in {a["filename"] for a in all_artifacts}:
-                    all_artifacts.append(art)
+                from app.skills.base import CodeArtifact
+                existing = {a.filename for a in all_artifacts}
+                if art["filename"] not in existing:
+                    all_artifacts.append(CodeArtifact(
+                        filename=art["filename"],
+                        content=art["content"],
+                        language=art["language"],
+                        description=art["description"],
+                    ))
                     summaries.append(f"✓ [grok] complement: {art['filename']}")
         except Exception as exc:
             logger.debug("Grok complement in grok/improve failed: %s", exc)
 
     return {
-        "success": len(errors) == 0,
+        "success": result.success,
         "instruction": request.instruction,
         "project_type": request.project_type,
         "provider": _llm_provider_label if '_llm_provider_label' in globals() else "unknown",
-        "analysis": plan.get("analysis", ""),
-        "plan_source": plan.get("source", "unknown"),
-        "artifacts": all_artifacts,
-        "errors": errors,
+        "analysis": result.plan.analysis,
+        "plan_source": result.plan.source,
+        "artifacts": [
+            {
+                "filename": a.filename,
+                "content": a.content,
+                "language": a.language,
+                "description": a.description,
+            }
+            for a in all_artifacts
+        ],
+        "errors": result.errors,
         "summary": "\n".join(summaries),
+        "dependencies": result.all_dependencies,
+        "tasks_executed": len(result.agent_results),
     }
 
 

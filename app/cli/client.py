@@ -117,7 +117,7 @@ class AgentsClient:
             return r.json()
 
     def download_cli_binary(self, dest_path: pathlib.Path, target_os: str = "linux") -> None:
-        """Stream the latest CLI binary for `target_os` ('linux' or 'windows') to dest_path."""
+        """Stream the latest CLI binary for `target_os` ('linux', 'windows', or 'macos') to dest_path."""
         with httpx.stream("GET", f"{self._base}/cli/download/{target_os}", timeout=180.0, follow_redirects=True) as r:
             r.raise_for_status()
             with open(dest_path, "wb") as f:

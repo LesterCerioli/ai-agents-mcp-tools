@@ -805,6 +805,9 @@ def update(
     elif system == "Linux":
         is_windows = False
         target_os = "linux"
+    elif system == "Darwin":
+        is_windows = False
+        target_os = "macos"
     else:
         console.print(
             f"[bold red]✗[/bold red] Self-update is not supported on {system} yet. "
